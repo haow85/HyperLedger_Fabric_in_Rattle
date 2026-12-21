@@ -1,0 +1,188 @@
+//! Chaincode interface and shim stub (Fabric `core/chaincode/shim`).
+//!
+//! `ChaincodeStub` models a subset of `ChaincodeStubInterface` inside a chaincode container:
+//! reads record the read set and versions, writes/deletes are buffered, events can be set.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::fabric::events::ChaincodeEvent;
+use crate::fabric::identity::Identity;
+use crate::fabric::ledger::Ledger;
+use crate::fabric::rwset::{composite_key, KVRead, KVWrite, ReadVersion, ReadWriteSet};
+
+/// Error returned by chaincode (Fabric `shim.Error`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChaincodeError {
+    pub message: String,
+}
+
+impl ChaincodeError {
+    pub fn new(message: &str) -> ChaincodeError {
+        ChaincodeError { message: message.to_string() }
+    }
+}
+
+impl fmt::Display for ChaincodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+/// Transaction-scoped chaincode execution context (snapshot isolation: reads see committed
+/// world state, writes are buffered first).
+pub struct ChaincodeStub<'a> {
+    ledger: &'a Ledger,
+    chaincode_name: String,
+    tx_id: String,
+    channel_id: String,
+    creator: Identity,
+    reads: Vec<KVRead>,
+    writes: Vec<KVWrite>,
+    events: Vec<ChaincodeEvent>,
+}
+
+impl<'a> ChaincodeStub<'a> {
+    pub fn new(
+        ledger: &'a Ledger,
+        chaincode_name: &str,
+        tx_id: &str,
+        channel_id: &str,
+        creator: Identity,
+    ) -> ChaincodeStub<'a> {
+        ChaincodeStub {
+            ledger,
+            chaincode_name: chaincode_name.to_string(),
+            tx_id: tx_id.to_string(),
+            channel_id: channel_id.to_string(),
+            creator,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn full_key(&self, key: &str) -> String {
+        composite_key(&self.chaincode_name, key)
+    }
+
+    fn record_read(&mut self, composite: &str, version: ReadVersion) {
+        if !self.reads.iter().any(|read| read.key.as_str() == composite) {
+            self.reads.push(KVRead { key: composite.to_string(), version });
+        }
+    }
+
+    /// `shim.ChaincodeStubInterface.GetState`
+    pub fn get_state(&mut self, key: &str) -> Option<Vec<u8>> {
+        let composite = self.full_key(key);
+        match self.ledger.get_state(&composite) {
+            Some(entry) => {
+                let value = entry.value.clone();
+                let version = ReadVersion::At(entry.version);
+                self.record_read(&composite, version);
+                Some(value)
+            }
+            None => {
+                self.record_read(&composite, ReadVersion::Absent);
+                None
+            }
+        }
+    }
+
+    /// `shim.ChaincodeStubInterface.PutState`
+    pub fn put_state(&mut self, key: &str, value: Vec<u8>) {
+        let composite = self.full_key(key);
+        if let Some(existing) = self.writes.iter_mut().find(|write| write.key.as_str() == composite.as_str()) {
+            existing.value = Some(value);
+        } else {
+            self.writes.push(KVWrite { key: composite, value: Some(value) });
+        }
+    }
+
+    /// `shim.ChaincodeStubInterface.DelState`
+    pub fn del_state(&mut self, key: &str) {
+        let composite = self.full_key(key);
+        if let Some(existing) = self.writes.iter_mut().find(|write| write.key.as_str() == composite.as_str()) {
+            existing.value = None;
+        } else {
+            self.writes.push(KVWrite { key: composite, value: None });
+        }
+    }
+
+    /// Simplified `shim.ChaincodeStubInterface.GetStateByRange`: query by key prefix.
+    pub fn get_state_by_range(&mut self, prefix: &str) -> Vec<(String, Vec<u8>)> {
+        let composite_prefix = self.full_key(prefix);
+        let namespace_len = self.chaincode_name.len() + 1;
+        let entries = self.ledger.range_state(&composite_prefix);
+        let mut result = Vec::new();
+        for (composite, value) in entries {
+            let user_key = composite[namespace_len..].to_string();
+            self.record_read(&composite, ReadVersion::At(value.version));
+            result.push((user_key, value.value));
+        }
+        result
+    }
+
+    pub fn get_tx_id(&self) -> &str {
+        &self.tx_id
+    }
+
+    pub fn get_channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
+    pub fn get_creator(&self) -> &Identity {
+        &self.creator
+    }
+
+    /// `shim.ChaincodeStubInterface.SetEvent`
+    pub fn set_event(&mut self, name: &str, payload: Vec<u8>) {
+        self.events.push(ChaincodeEvent {
+            chaincode_name: self.chaincode_name.clone(),
+            tx_id: self.tx_id.clone(),
+            event_name: name.to_string(),
+            payload,
+        });
+    }
+
+    /// Finish simulation and take out the read-write set and events.
+    pub fn into_parts(self) -> (ReadWriteSet, Vec<ChaincodeEvent>) {
+        (ReadWriteSet { reads: self.reads, writes: self.writes }, self.events)
+    }
+}
+
+/// Chaincode interface (Fabric `shim.Chaincode`).
+pub trait Chaincode {
+    fn invoke(
+        &self,
+        stub: &mut ChaincodeStub<'_>,
+        function: &str,
+        args: &[String],
+    ) -> Result<Vec<u8>, ChaincodeError>;
+}
+
+/// Registry of chaincodes installed on a peer.
+pub struct ChaincodeRegistry {
+    chaincodes: BTreeMap<String, Box<dyn Chaincode>>,
+}
+
+impl ChaincodeRegistry {
+    pub fn new() -> ChaincodeRegistry {
+        ChaincodeRegistry { chaincodes: BTreeMap::new() }
+    }
+
+    pub fn install(&mut self, name: &str, chaincode: Box<dyn Chaincode>) {
+        self.chaincodes.insert(name.to_string(), chaincode);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&dyn Chaincode> {
+        match self.chaincodes.get(name) {
+            Some(chaincode) => Some(&**chaincode),
+            None => None,
+        }
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.chaincodes.contains_key(name)
+    }
+}

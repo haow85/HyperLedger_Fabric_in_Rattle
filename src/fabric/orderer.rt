@@ -1,0 +1,98 @@
+//! Ordering service (Fabric orderer Broadcast / Deliver semantics).
+//!
+//! Real Fabric reaches consensus among orderer nodes with Raft (or BFT). This is a
+//! single-process orderer: it accepts endorsed transactions, batches them, cuts blocks on
+//! the batch limit or on timeout (`cut_block`), and maintains block height and the
+//! previous-hash chain.
+
+use std::fmt;
+
+use crate::fabric::block::{Block, Transaction};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrdererError {
+    WrongChannel { expected: String, got: String },
+}
+
+impl fmt::Display for OrdererError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrdererError::WrongChannel { expected, got } => {
+                write!(f, "transaction is for channel `{got}`, but this orderer serves `{expected}`")
+            }
+        }
+    }
+}
+
+pub struct Orderer {
+    channel_id: String,
+    max_tx_per_block: usize,
+    blocks: Vec<Block>,
+    pending: Vec<Transaction>,
+}
+
+impl Orderer {
+    pub fn new(channel_id: &str, max_tx_per_block: usize) -> Orderer {
+        let limit = if max_tx_per_block == 0 { 1 } else { max_tx_per_block };
+        Orderer {
+            channel_id: channel_id.to_string(),
+            max_tx_per_block: limit,
+            blocks: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn channel_id(&self) -> &str {
+        &self.channel_id
+    }
+
+    pub fn height(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    pub fn block(&self, number: u64) -> Option<&Block> {
+        self.blocks.get(number as usize)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn max_tx_per_block(&self) -> usize {
+        self.max_tx_per_block
+    }
+
+    /// `Broadcast`: enqueue a transaction for the next block cut.
+    pub fn broadcast(&mut self, tx: Transaction) -> Result<(), OrdererError> {
+        if tx.channel_id != self.channel_id {
+            return Err(OrdererError::WrongChannel {
+                expected: self.channel_id.clone(),
+                got: tx.channel_id,
+            });
+        }
+        self.pending.push(tx);
+        Ok(())
+    }
+
+    /// Whether the batch limit is reached (Fabric's PreferredMaxBytes cut trigger).
+    pub fn should_cut(&self) -> bool {
+        self.pending.len() >= self.max_tx_per_block
+    }
+
+    /// Cut a block (batch-limit or batch-timeout trigger); returns None when nothing is pending.
+    pub fn cut_block(&mut self) -> Option<Block> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let number = self.blocks.len() as u64;
+        let previous_hash = match self.blocks.last() {
+            Some(block) => block.hash(),
+            None => [0u8; 32],
+        };
+        let transactions = self.pending.clone();
+        self.pending.clear();
+        let block = Block::new(number, previous_hash, transactions);
+        self.blocks.push(block.clone());
+        Some(block)
+    }
+}

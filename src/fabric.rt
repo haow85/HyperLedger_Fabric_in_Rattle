@@ -1,0 +1,20 @@
+//! Module entry point for the Hyperledger Fabric core model (single-process simulation).
+//!
+//! Dependencies flow bottom-up:
+//! crypto/codec -> rwset/identity/events -> block/ledger -> chaincode/policy
+//! -> endorser/orderer/committer -> peer/network.
+pub mod asset;
+pub mod block;
+pub mod chaincode;
+pub mod codec;
+pub mod committer;
+pub mod crypto;
+pub mod endorser;
+pub mod events;
+pub mod identity;
+pub mod ledger;
+pub mod network;
+pub mod orderer;
+pub mod peer;
+pub mod policy;
+pub mod rwset;

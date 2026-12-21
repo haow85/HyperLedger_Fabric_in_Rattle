@@ -1,0 +1,23 @@
+# fabric-rt: a rewrite of the Hyperledger Fabric core transaction pipeline in Rattle
+# (Rust dialect).
+#
+# Rattle currently supports x86-64 Linux only and has no package registry, so it is built
+# as a monorepo with Bazel. First clone https://github.com/anthropics/rattle next to this
+# repository and bootstrap its compiler on Linux as described in its rattle/README.md
+# (about 4-6 hours, 12 cores / 32 GiB RAM):
+#
+#   git clone https://github.com/anthropics/rattle ../rattle
+#   (cd ../rattle/rattle && ./bootstrap.sh)   # produces ../rattle/rattle/build/rattle
+#
+# Then, from this directory (Bazel 9.3.1, see .bazelversion):
+#   bazel build //:fabric_rt
+#   bazel-bin/fabric_rt/fabric_rt
+#   bazel test //:tests
+#
+# If your Rattle checkout lives elsewhere, adjust the local_path_override below.
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

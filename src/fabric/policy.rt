@@ -1,0 +1,81 @@
+//! Endorsement policies (Fabric `common/policies.SignaturePolicyEnvelope`).
+//!
+//! Supports SignedBy (an MSP and role), All, Any and NOf combinators.
+
+use crate::fabric::block::Endorsement;
+use crate::fabric::crypto::Hash;
+use crate::fabric::identity::{MspRegistry, Role};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndorsementPolicy {
+    SignedBy { msp_id: String, role: Role },
+    All(Vec<EndorsementPolicy>),
+    Any(Vec<EndorsementPolicy>),
+    NOf { n: usize, policies: Vec<EndorsementPolicy> },
+}
+
+fn join_policies(policies: &[EndorsementPolicy]) -> String {
+    let mut out = String::new();
+    for (index, policy) in policies.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&policy.label());
+    }
+    out
+}
+
+impl EndorsementPolicy {
+    pub fn signed_by(msp_id: &str, role: Role) -> EndorsementPolicy {
+        EndorsementPolicy::SignedBy { msp_id: msp_id.to_string(), role }
+    }
+
+    pub fn all(policies: Vec<EndorsementPolicy>) -> EndorsementPolicy {
+        EndorsementPolicy::All(policies)
+    }
+
+    pub fn any(policies: Vec<EndorsementPolicy>) -> EndorsementPolicy {
+        EndorsementPolicy::Any(policies)
+    }
+
+    pub fn n_of(n: usize, policies: Vec<EndorsementPolicy>) -> EndorsementPolicy {
+        EndorsementPolicy::NOf { n, policies }
+    }
+
+    /// Whether the endorsements satisfy this policy; signatures must be valid over `digest`.
+    pub fn evaluate(&self, endorsements: &[Endorsement], msp: &MspRegistry, digest: &Hash) -> bool {
+        match self {
+            EndorsementPolicy::SignedBy { msp_id, role } => endorsements.iter().any(|endorsement| {
+                endorsement.endorser.msp_id.as_str() == msp_id.as_str()
+                    && endorsement.endorser.role == *role
+                    && msp.verify(&endorsement.endorser, digest, &endorsement.signature)
+            }),
+            EndorsementPolicy::All(policies) => {
+                policies.iter().all(|policy| policy.evaluate(endorsements, msp, digest))
+            }
+            EndorsementPolicy::Any(policies) => {
+                policies.iter().any(|policy| policy.evaluate(endorsements, msp, digest))
+            }
+            EndorsementPolicy::NOf { n, policies } => {
+                let satisfied = policies
+                    .iter()
+                    .filter(|policy| policy.evaluate(endorsements, msp, digest))
+                    .count();
+                satisfied >= *n
+            }
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            EndorsementPolicy::SignedBy { msp_id, role } => {
+                format!("{}:{}", msp_id, role.label())
+            }
+            EndorsementPolicy::All(policies) => format!("AND({})", join_policies(policies)),
+            EndorsementPolicy::Any(policies) => format!("OR({})", join_policies(policies)),
+            EndorsementPolicy::NOf { n, policies } => {
+                format!("{}OF({})", n, join_policies(policies))
+            }
+        }
+    }
+}

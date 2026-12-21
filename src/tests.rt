@@ -1,0 +1,318 @@
+//! Unit tests: hashing, block chain, endorsement flow, MVCC, policy checks, signature
+//! tampering, range queries and history.
+
+use crate::fabric::asset::AssetChaincode;
+use crate::fabric::block::Block;
+use crate::fabric::committer::{CommitError, Committer, TxValidationCode};
+use crate::fabric::crypto::{hex_encode, sha256};
+use crate::fabric::endorser::{assemble_transaction, EndorseError};
+use crate::fabric::identity::{Role, Signer};
+use crate::fabric::network::{FabricNetwork, NetworkError};
+use crate::fabric::orderer::{Orderer, OrdererError};
+use crate::fabric::policy::EndorsementPolicy;
+use crate::fabric::rwset::composite_key;
+
+struct Fixture {
+    net: FabricNetwork,
+    p0: usize,
+    p1: usize,
+    user: Signer,
+}
+
+fn fixture(batch: usize) -> Fixture {
+    let mut net = FabricNetwork::new("testchannel", batch);
+    let org1_peer = net.enroll("Org1MSP", "peer0.org1", Role::Peer, "org1-secret".as_bytes());
+    let org2_peer = net.enroll("Org2MSP", "peer0.org2", Role::Peer, "org2-secret".as_bytes());
+    let user = net.enroll("Org1MSP", "User1@org1", Role::Client, "user-secret".as_bytes());
+    let p0 = net.add_peer("peer0.org1", org1_peer);
+    let p1 = net.add_peer("peer0.org2", org2_peer);
+    net.install_chaincode(p0, "asset", Box::new(AssetChaincode)).unwrap();
+    net.install_chaincode(p1, "asset", Box::new(AssetChaincode)).unwrap();
+    net.set_endorsement_policy(
+        "asset",
+        EndorsementPolicy::all(vec![
+            EndorsementPolicy::signed_by("Org1MSP", Role::Peer),
+            EndorsementPolicy::signed_by("Org2MSP", Role::Peer),
+        ]),
+    );
+    Fixture { net, p0, p1, user }
+}
+
+#[test]
+fn sha256_matches_known_vectors() {
+    assert_eq!(
+        hex_encode(&sha256(&[])),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_encode(&sha256("abc".as_bytes())),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex_encode(&sha256(
+            "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_bytes()
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn commits_valid_transaction_and_queries_state() {
+    let mut f = fixture(1);
+    let outcome = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+    assert_eq!(outcome.validation(), Some(TxValidationCode::Valid));
+
+    let value = f
+        .net
+        .query(&f.user, "asset", "ReadAsset", &["asset001"], f.p0)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(value).unwrap(),
+        "Alice|100|https://example.com/asset001"
+    );
+
+    // Both peers end up with the same ledger.
+    assert_eq!(f.net.peers[f.p0].ledger_height(), 1);
+    assert_eq!(f.net.peers[f.p1].ledger_height(), 1);
+    assert_eq!(
+        f.net.peers[f.p0].ledger().last_hash(),
+        f.net.peers[f.p1].ledger().last_hash()
+    );
+}
+
+#[test]
+fn orderer_batches_and_links_blocks() {
+    let mut f = fixture(2);
+
+    let first = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+    assert!(first.is_pending());
+    assert_eq!(f.net.orderer.height(), 0);
+    assert_eq!(f.net.orderer.pending_count(), 1);
+
+    let second = f
+        .net
+        .submit(
+            &f.user,
+            "asset",
+            "CreateAsset",
+            &["asset009", "Zoe", "900", "https://example.com/asset009"],
+            &[f.p0, f.p1],
+        )
+        .unwrap();
+    assert_eq!(second.validation(), Some(TxValidationCode::Valid));
+    assert_eq!(f.net.orderer.height(), 1);
+    // One block commit result per peer.
+    assert_eq!(second.committed.len(), 2);
+
+    let block0 = f.net.orderer.block(0).unwrap().clone();
+    assert_eq!(block0.transactions.len(), 2);
+    assert_eq!(block0.header.number, 0);
+    assert_eq!(block0.header.previous_hash, [0u8; 32]);
+
+    // Batch-timeout path: flush cuts the next block.
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "DeleteAsset", &["asset009"], &[f.p0, f.p1])
+        .unwrap();
+    let flushed = f.net.flush().unwrap();
+    assert_eq!(flushed.len(), 2);
+    assert_eq!(f.net.orderer.height(), 2);
+    let block1 = f.net.orderer.block(1).unwrap();
+    assert_eq!(block1.header.previous_hash, block0.hash());
+    assert!(block1.data_hash_valid());
+}
+
+#[test]
+fn concurrent_transfers_conflict_on_mvcc() {
+    let mut f = fixture(2);
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+    let flushed = f.net.flush().unwrap();
+    assert_eq!(flushed.len(), 2);
+
+    // Both transfers are simulated against the same world-state version; the second
+    // transaction triggers the batch cut.
+    let first = f
+        .net
+        .submit(&f.user, "asset", "TransferAsset", &["asset001", "Bob"], &[f.p0, f.p1])
+        .unwrap();
+    assert!(first.is_pending());
+    let second = f
+        .net
+        .submit(&f.user, "asset", "TransferAsset", &["asset001", "Mallory"], &[f.p0, f.p1])
+        .unwrap();
+    assert_eq!(second.validation(), Some(TxValidationCode::MvccReadConflict));
+
+    let block = &second.committed[0];
+    assert_eq!(block.tx_results.len(), 2);
+    assert_eq!(block.tx_results[0].code, TxValidationCode::Valid);
+    assert_eq!(block.tx_results[1].code, TxValidationCode::MvccReadConflict);
+
+    let value = f
+        .net
+        .query(&f.user, "asset", "ReadAsset", &["asset001"], f.p0)
+        .unwrap();
+    assert_eq!(String::from_utf8(value).unwrap(), "Bob|100|https://example.com/asset001");
+}
+
+#[test]
+fn rejects_transaction_without_required_endorsement() {
+    let mut f = fixture(1);
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+
+    let outcome = f
+        .net
+        .submit(&f.user, "asset", "TransferAsset", &["asset001", "Eve"], &[f.p0])
+        .unwrap();
+    assert_eq!(outcome.validation(), Some(TxValidationCode::EndorsementPolicyFailure));
+
+    let value = f
+        .net
+        .query(&f.user, "asset", "ReadAsset", &["asset001"], f.p0)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(value).unwrap(),
+        "Alice|100|https://example.com/asset001"
+    );
+}
+
+#[test]
+fn rejects_tampered_transaction_and_endorsement() {
+    let mut f = fixture(1);
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+
+    // Tamper with the client signature.
+    let proposal = f.net.build_proposal(&f.user, "asset", "ReadAsset", &["asset001"]);
+    let responses = vec![
+        f.net.peers[f.p0].endorse(&proposal, &f.net.msp).unwrap(),
+        f.net.peers[f.p1].endorse(&proposal, &f.net.msp).unwrap(),
+    ];
+    let mut tx = assemble_transaction(&proposal, &responses, &f.user).unwrap();
+    tx.signature[0] ^= 0xff;
+    f.net.orderer.broadcast(tx).unwrap();
+    let blocks = f.net.flush().unwrap();
+    assert_eq!(blocks[0].tx_results[0].code, TxValidationCode::InvalidSignature);
+
+    // Tamper with one endorsement signature.
+    let proposal = f
+        .net
+        .build_proposal(&f.user, "asset", "TransferAsset", &["asset001", "Bob"]);
+    let responses = vec![
+        f.net.peers[f.p0].endorse(&proposal, &f.net.msp).unwrap(),
+        f.net.peers[f.p1].endorse(&proposal, &f.net.msp).unwrap(),
+    ];
+    let mut tx = assemble_transaction(&proposal, &responses, &f.user).unwrap();
+    tx.endorsements[0].signature[0] ^= 0xff;
+    f.net.orderer.broadcast(tx).unwrap();
+    let blocks = f.net.flush().unwrap();
+    assert_eq!(blocks[0].tx_results[0].code, TxValidationCode::EndorsementPolicyFailure);
+}
+
+#[test]
+fn committer_rejects_bad_blocks() {
+    let mut f = fixture(1);
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+    let block0 = f.net.orderer.block(0).unwrap().clone();
+    let policies = f.net.policies.clone();
+
+    let mut committer = Committer::new("testchannel");
+    committer.commit_block(&block0, &policies, &f.net.msp).unwrap();
+    // Committing the same block twice: height mismatch.
+    let again = committer.commit_block(&block0, &policies, &f.net.msp);
+    assert_eq!(again, Err(CommitError::OutOfOrder { expected: 1, got: 0 }));
+
+    // Previous block hash mismatch.
+    let mut bad_prev = Block::new(1, block0.hash(), Vec::new());
+    bad_prev.header.previous_hash = [7u8; 32];
+    assert_eq!(
+        committer.commit_block(&bad_prev, &policies, &f.net.msp),
+        Err(CommitError::PreviousHashMismatch)
+    );
+
+    // Data hash mismatch.
+    let mut bad_data = Block::new(1, block0.hash(), Vec::new());
+    bad_data.header.data_hash = [9u8; 32];
+    assert_eq!(
+        committer.commit_block(&bad_data, &policies, &f.net.msp),
+        Err(CommitError::DataHashMismatch)
+    );
+}
+
+#[test]
+fn range_query_history_and_delete() {
+    let mut f = fixture(1);
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "InitLedger", &[], &[f.p0, f.p1])
+        .unwrap();
+
+    let all = f.net.query(&f.user, "asset", "GetAllAssets", &[], f.p0).unwrap();
+    let text = String::from_utf8(all).unwrap();
+    assert!(text.contains("asset001=Alice|100|"));
+    assert!(text.contains("asset003=Carol|300|"));
+
+    let _ = f
+        .net
+        .submit(&f.user, "asset", "DeleteAsset", &["asset002"], &[f.p0, f.p1])
+        .unwrap();
+    let all = f.net.query(&f.user, "asset", "GetAllAssets", &[], f.p0).unwrap();
+    let text = String::from_utf8(all).unwrap();
+    assert!(!text.contains("asset002"));
+    assert!(text.contains("asset001="));
+
+    let key = composite_key("asset", "asset.asset002");
+    let history = f.net.peers[f.p0].ledger().history(&key);
+    assert_eq!(history.len(), 2);
+    assert!(history[0].value.is_some());
+    assert!(history[1].value.is_none());
+    assert!(f.net.peers[f.p0].ledger().get_state(&key).is_none());
+}
+
+#[test]
+fn endorsement_errors_are_reported() {
+    let mut f = fixture(1);
+
+    let missing_chaincode = f.net.query(&f.user, "missing", "ReadAsset", &["x"], f.p0);
+    assert!(matches!(missing_chaincode, Err(NetworkError::Endorse(EndorseError::UnknownChaincode(_)))));
+
+    let missing_function = f.net.query(&f.user, "asset", "NoSuchFunction", &[], f.p0);
+    assert!(matches!(missing_function, Err(NetworkError::Endorse(EndorseError::ChaincodeFailed(_)))));
+
+    let bad_peer = f.net.query(&f.user, "asset", "InitLedger", &[], 99);
+    assert_eq!(bad_peer, Err(NetworkError::UnknownPeer(99)));
+
+    // When the proposal signature is tampered with, the endorser rejects it outright.
+    let mut proposal = f.net.build_proposal(&f.user, "asset", "InitLedger", &[]);
+    proposal.signature[0] ^= 0xff;
+    let rejected = f.net.peers[f.p0].endorse(&proposal, &f.net.msp);
+    assert!(matches!(rejected, Err(EndorseError::InvalidProposalSignature)));
+}
+
+#[test]
+fn orderer_rejects_wrong_channel() {
+    let mut f = fixture(1);
+    let proposal = f.net.build_proposal(&f.user, "asset", "InitLedger", &[]);
+    let responses = vec![f.net.peers[f.p0].endorse(&proposal, &f.net.msp).unwrap()];
+    let tx = assemble_transaction(&proposal, &responses, &f.user).unwrap();
+
+    let mut orderer = Orderer::new("otherchannel", 1);
+    let error = orderer.broadcast(tx).unwrap_err();
+    assert!(matches!(error, OrdererError::WrongChannel { .. }));
+}

@@ -1,0 +1,27 @@
+# fabric_core: Fabric core model library (src/lib.rt + src/fabric/*.rt + tests src/tests.rt)
+# fabric_rt: demo binary (src/main.rt) running the full endorse -> order -> commit flow
+# tests: runs the #[test] functions of fabric_core
+#
+# Rattle's Rust dialect comes with automatic memory-safety proofs; the build proves
+# #[test] functions along with the rest of the crate.
+
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fabric_core",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "fabric_rt",
+    deps = [
+        ":fabric_core",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "tests",
+    size = "small",
+    crate = ":fabric_core",
+)

@@ -1,0 +1,71 @@
+//! Peer node: combines the endorser, committer, ledger copy and installed chaincodes.
+
+use std::collections::BTreeMap;
+
+use crate::fabric::block::Block;
+use crate::fabric::chaincode::{Chaincode, ChaincodeRegistry};
+use crate::fabric::committer::{BlockResult, CommitError, Committer};
+use crate::fabric::endorser::{endorse, EndorseError, EndorsementResponse, Proposal};
+use crate::fabric::identity::{MspRegistry, Signer};
+use crate::fabric::ledger::Ledger;
+use crate::fabric::policy::EndorsementPolicy;
+use crate::fabric::rwset::composite_key;
+
+pub struct Peer {
+    pub name: String,
+    pub signer: Signer,
+    pub channel_id: String,
+    pub committer: Committer,
+    pub chaincodes: ChaincodeRegistry,
+}
+
+impl Peer {
+    pub fn new(name: &str, signer: Signer, channel_id: &str) -> Peer {
+        Peer {
+            name: name.to_string(),
+            signer,
+            channel_id: channel_id.to_string(),
+            committer: Committer::new(channel_id),
+            chaincodes: ChaincodeRegistry::new(),
+        }
+    }
+
+    pub fn install(&mut self, name: &str, chaincode: Box<dyn Chaincode>) {
+        self.chaincodes.install(name, chaincode);
+    }
+
+    /// Act as an endorsing peer: simulate the proposal and sign the result.
+    pub fn endorse(
+        &self,
+        proposal: &Proposal,
+        msp: &MspRegistry,
+    ) -> Result<EndorsementResponse, EndorseError> {
+        endorse(proposal, &self.committer.ledger, &self.chaincodes, msp, &self.signer)
+    }
+
+    /// Validate and commit a block received from the ordering service to the local ledger.
+    pub fn commit(
+        &mut self,
+        block: &Block,
+        policies: &BTreeMap<String, EndorsementPolicy>,
+        msp: &MspRegistry,
+    ) -> Result<BlockResult, CommitError> {
+        self.committer.commit_block(block, policies, msp)
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.committer.ledger
+    }
+
+    pub fn ledger_height(&self) -> u64 {
+        self.committer.ledger.height()
+    }
+
+    /// Read the value of a chaincode key from the local world state.
+    pub fn read_state(&self, chaincode: &str, key: &str) -> Option<Vec<u8>> {
+        self.committer
+            .ledger
+            .get_state(&composite_key(chaincode, key))
+            .map(|entry| entry.value.clone())
+    }
+}

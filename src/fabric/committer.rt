@@ -1,0 +1,185 @@
+//! Committer logic (Fabric `core/committer` + `core/ledger/kvledger/txmgmt` validation):
+//! validate the block header chain, client signature, endorsement policy and MVCC, then
+//! write the world state and record history.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::fabric::block::{Block, Transaction};
+use crate::fabric::crypto::Hash;
+use crate::fabric::events::ChaincodeEvent;
+use crate::fabric::identity::MspRegistry;
+use crate::fabric::ledger::Ledger;
+use crate::fabric::policy::EndorsementPolicy;
+
+/// Transaction validation codes (a common subset of Fabric `peer.TxValidationCode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxValidationCode {
+    Valid,
+    InvalidSignature,
+    EndorsementPolicyFailure,
+    MvccReadConflict,
+    UnknownChaincode,
+    WrongChannel,
+}
+
+impl TxValidationCode {
+    pub fn is_valid(self) -> bool {
+        self == TxValidationCode::Valid
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TxValidationCode::Valid => "VALID",
+            TxValidationCode::InvalidSignature => "INVALID_SIGNATURE",
+            TxValidationCode::EndorsementPolicyFailure => "ENDORSEMENT_POLICY_FAILURE",
+            TxValidationCode::MvccReadConflict => "MVCC_READ_CONFLICT",
+            TxValidationCode::UnknownChaincode => "UNKNOWN_CHAINCODE",
+            TxValidationCode::WrongChannel => "WRONG_CHANNEL",
+        }
+    }
+}
+
+fn validation_message(code: TxValidationCode) -> &'static str {
+    match code {
+        TxValidationCode::Valid => "transaction committed",
+        TxValidationCode::InvalidSignature => "client signature verification failed",
+        TxValidationCode::EndorsementPolicyFailure => "endorsements do not satisfy the chaincode policy",
+        TxValidationCode::MvccReadConflict => "a key read by the transaction changed before commit",
+        TxValidationCode::UnknownChaincode => "no endorsement policy is defined for this chaincode",
+        TxValidationCode::WrongChannel => "transaction belongs to another channel",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxValidationResult {
+    pub tx_id: String,
+    pub code: TxValidationCode,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockResult {
+    pub block_number: u64,
+    pub block_hash: Hash,
+    pub tx_results: Vec<TxValidationResult>,
+    /// Only events from valid transactions are committed.
+    pub events: Vec<ChaincodeEvent>,
+}
+
+impl BlockResult {
+    pub fn validation_of(&self, tx_id: &str) -> Option<TxValidationCode> {
+        self.tx_results
+            .iter()
+            .find(|result| result.tx_id.as_str() == tx_id)
+            .map(|result| result.code)
+    }
+
+    pub fn valid_count(&self) -> usize {
+        self.tx_results.iter().filter(|result| result.code.is_valid()).count()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitError {
+    OutOfOrder { expected: u64, got: u64 },
+    PreviousHashMismatch,
+    DataHashMismatch,
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CommitError::OutOfOrder { expected, got } => {
+                write!(f, "expected block #{expected}, got block #{got}")
+            }
+            CommitError::PreviousHashMismatch => {
+                write!(f, "previous_hash does not match the local chain head")
+            }
+            CommitError::DataHashMismatch => {
+                write!(f, "data_hash does not match the transactions in the block")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Committer {
+    pub channel_id: String,
+    pub ledger: Ledger,
+}
+
+impl Committer {
+    pub fn new(channel_id: &str) -> Committer {
+        Committer { channel_id: channel_id.to_string(), ledger: Ledger::new() }
+    }
+
+    /// Validate and commit a whole block. Structural block errors return `Err`; a failed
+    /// transaction only records a validation code and does not stop the block from committing.
+    pub fn commit_block(
+        &mut self,
+        block: &Block,
+        policies: &BTreeMap<String, EndorsementPolicy>,
+        msp: &MspRegistry,
+    ) -> Result<BlockResult, CommitError> {
+        let expected = self.ledger.height();
+        if block.header.number != expected {
+            return Err(CommitError::OutOfOrder { expected, got: block.header.number });
+        }
+        if block.header.previous_hash != self.ledger.last_hash() {
+            return Err(CommitError::PreviousHashMismatch);
+        }
+        if !block.data_hash_valid() {
+            return Err(CommitError::DataHashMismatch);
+        }
+
+        let block_number = block.header.number;
+        let mut tx_results = Vec::new();
+        let mut committed_events = Vec::new();
+        for (index, tx) in block.transactions.iter().enumerate() {
+            let tx_num = index as u32;
+            let code = self.validate_transaction(tx, policies, msp);
+            if code.is_valid() {
+                self.ledger.apply_transaction(block_number, tx_num, &tx.tx_id, &tx.rwset);
+                for event in &tx.events {
+                    committed_events.push(event.clone());
+                }
+            }
+            tx_results.push(TxValidationResult {
+                tx_id: tx.tx_id.clone(),
+                code,
+                message: validation_message(code).to_string(),
+            });
+        }
+        let block_hash = block.hash();
+        self.ledger.append_block(block.clone());
+        Ok(BlockResult { block_number, block_hash, tx_results, events: committed_events })
+    }
+
+    /// Validate one transaction in Fabric commit-path order:
+    /// channel -> client signature -> chaincode/policy present -> endorsement policy -> MVCC.
+    fn validate_transaction(
+        &self,
+        tx: &Transaction,
+        policies: &BTreeMap<String, EndorsementPolicy>,
+        msp: &MspRegistry,
+    ) -> TxValidationCode {
+        if tx.channel_id != self.channel_id {
+            return TxValidationCode::WrongChannel;
+        }
+        if !msp.verify(&tx.creator, &tx.signing_digest(), &tx.signature) {
+            return TxValidationCode::InvalidSignature;
+        }
+        let policy = match policies.get(&tx.invocation.chaincode_name) {
+            Some(policy) => policy,
+            None => return TxValidationCode::UnknownChaincode,
+        };
+        if !policy.evaluate(&tx.endorsements, msp, &tx.endorsement_digest()) {
+            return TxValidationCode::EndorsementPolicyFailure;
+        }
+        if !self.ledger.validate_mvcc(&tx.rwset) {
+            return TxValidationCode::MvccReadConflict;
+        }
+        TxValidationCode::Valid
+    }
+}

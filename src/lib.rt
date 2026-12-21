@@ -1,0 +1,10 @@
+//! fabric-rt: a rewrite of the Hyperledger Fabric core transaction pipeline in Rattle (Rust dialect).
+//!
+//! Library crate root: declares modules and tests. Rattle's Rust dialect proves memory safety
+//! automatically, so no manual pre/post condition clauses are needed to get memory safety.
+#![dialect(Rust)]
+
+pub mod fabric;
+
+#[cfg(test)]
+mod tests;

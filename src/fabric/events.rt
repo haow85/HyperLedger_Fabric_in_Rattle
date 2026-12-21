@@ -1,0 +1,35 @@
+//! Chaincode events (Fabric's `ChaincodeEvent`), emitted with a block result after commit.
+
+use crate::fabric::codec::{put_bytes, put_str, put_u32};
+use crate::fabric::crypto::{sha256, Hash};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChaincodeEvent {
+    pub chaincode_name: String,
+    pub tx_id: String,
+    pub event_name: String,
+    pub payload: Vec<u8>,
+}
+
+impl ChaincodeEvent {
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        put_str(out, &self.chaincode_name);
+        put_str(out, &self.tx_id);
+        put_str(out, &self.event_name);
+        put_bytes(out, &self.payload);
+    }
+}
+
+/// Deterministic encoding of an event list, used in transaction digests and block data hashes.
+pub fn encode_events(events: &[ChaincodeEvent]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u32(&mut out, events.len() as u32);
+    for event in events {
+        event.encode_into(&mut out);
+    }
+    out
+}
+
+pub fn events_digest(events: &[ChaincodeEvent]) -> Hash {
+    sha256(&encode_events(events))
+}

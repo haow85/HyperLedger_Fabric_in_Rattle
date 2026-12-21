@@ -1,0 +1,195 @@
+//! Endorser logic (Fabric `core/endorser`):
+//! verify client signature -> simulate chaincode -> build rwset/events -> sign as the endorser.
+
+use std::fmt;
+
+use crate::fabric::block::{
+    compute_tx_id, endorsement_digest_parts, tx_signing_digest, ChaincodeInvocation, Endorsement,
+    Transaction, TxType,
+};
+use crate::fabric::chaincode::{ChaincodeRegistry, ChaincodeStub};
+use crate::fabric::crypto::Hash;
+use crate::fabric::events::ChaincodeEvent;
+use crate::fabric::identity::{Identity, MspRegistry, Signer};
+use crate::fabric::ledger::Ledger;
+use crate::fabric::rwset::ReadWriteSet;
+
+/// A transaction proposal from the client (Fabric `SignedProposal` + `ChaincodeProposalPayload`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub channel_id: String,
+    pub tx_id: String,
+    pub timestamp: u64,
+    pub epoch: u64,
+    pub creator: Identity,
+    pub nonce: Vec<u8>,
+    pub invocation: ChaincodeInvocation,
+    /// Client signature over `digest()`.
+    pub signature: [u8; 32],
+}
+
+impl Proposal {
+    pub fn new(
+        channel_id: &str,
+        creator: &Identity,
+        nonce: Vec<u8>,
+        timestamp: u64,
+        invocation: ChaincodeInvocation,
+    ) -> Proposal {
+        let tx_id = compute_tx_id(channel_id, creator, &nonce, timestamp, &invocation);
+        Proposal {
+            channel_id: channel_id.to_string(),
+            tx_id,
+            timestamp,
+            epoch: 0,
+            creator: creator.clone(),
+            nonce,
+            invocation,
+            signature: [0u8; 32],
+        }
+    }
+
+    pub fn digest(&self) -> Hash {
+        tx_signing_digest(
+            &self.channel_id,
+            &self.tx_id,
+            self.timestamp,
+            self.epoch,
+            &self.creator,
+            &self.nonce,
+            &self.invocation,
+        )
+    }
+
+    /// Sign as the client, producing a signed proposal that can be sent to endorsers.
+    pub fn signed(mut self, client: &Signer) -> Proposal {
+        let digest = self.digest();
+        self.signature = client.sign(&digest);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndorseError {
+    UnknownChaincode(String),
+    InvalidProposalSignature,
+    ChaincodeFailed(String),
+    EmptyEndorsements,
+    EndorsementMismatch,
+}
+
+impl fmt::Display for EndorseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EndorseError::UnknownChaincode(name) => {
+                write!(f, "chaincode `{name}` is not installed on this peer")
+            }
+            EndorseError::InvalidProposalSignature => {
+                write!(f, "proposal signature is not valid for its creator")
+            }
+            EndorseError::ChaincodeFailed(message) => write!(f, "chaincode failed: {message}"),
+            EndorseError::EmptyEndorsements => write!(f, "transaction has no endorsements"),
+            EndorseError::EndorsementMismatch => {
+                write!(f, "endorsers disagree on the simulation result")
+            }
+        }
+    }
+}
+
+/// Proposal response returned by an endorsing peer (Fabric `ProposalResponse`).
+#[derive(Clone, Debug)]
+pub struct EndorsementResponse {
+    pub tx_id: String,
+    pub channel_id: String,
+    pub response: Vec<u8>,
+    pub rwset: ReadWriteSet,
+    pub events: Vec<ChaincodeEvent>,
+    pub endorsement: Endorsement,
+}
+
+/// Simulate a proposal on an endorsing peer and sign the result.
+pub fn endorse(
+    proposal: &Proposal,
+    ledger: &Ledger,
+    chaincodes: &ChaincodeRegistry,
+    msp: &MspRegistry,
+    endorser: &Signer,
+) -> Result<EndorsementResponse, EndorseError> {
+    if !msp.verify(&proposal.creator, &proposal.digest(), &proposal.signature) {
+        return Err(EndorseError::InvalidProposalSignature);
+    }
+    let chaincode = match chaincodes.get(&proposal.invocation.chaincode_name) {
+        Some(chaincode) => chaincode,
+        None => {
+            return Err(EndorseError::UnknownChaincode(
+                proposal.invocation.chaincode_name.clone(),
+            ));
+        }
+    };
+    let mut stub = ChaincodeStub::new(
+        ledger,
+        &proposal.invocation.chaincode_name,
+        &proposal.tx_id,
+        &proposal.channel_id,
+        proposal.creator.clone(),
+    );
+    let response = match chaincode.invoke(&mut stub, &proposal.invocation.function, &proposal.invocation.args) {
+        Ok(response) => response,
+        Err(error) => return Err(EndorseError::ChaincodeFailed(error.message)),
+    };
+    let (rwset, events) = stub.into_parts();
+    let digest = endorsement_digest_parts(
+        &proposal.channel_id,
+        &proposal.tx_id,
+        &response,
+        &rwset,
+        &events,
+    );
+    let signature = endorser.sign(&digest);
+    Ok(EndorsementResponse {
+        tx_id: proposal.tx_id.clone(),
+        channel_id: proposal.channel_id.clone(),
+        response,
+        rwset,
+        events,
+        endorsement: Endorsement { endorser: endorser.identity.clone(), signature },
+    })
+}
+
+/// Client-side assembly: combine endorsement responses into a transaction and sign it.
+/// All endorsers must agree on the simulation result (deterministic chaincode requirement).
+pub fn assemble_transaction(
+    proposal: &Proposal,
+    responses: &[EndorsementResponse],
+    client: &Signer,
+) -> Result<Transaction, EndorseError> {
+    if responses.is_empty() {
+        return Err(EndorseError::EmptyEndorsements);
+    }
+    let first = &responses[0];
+    for other in &responses[1..] {
+        if other.rwset != first.rwset || other.response != first.response || other.events != first.events {
+            return Err(EndorseError::EndorsementMismatch);
+        }
+    }
+    let endorsements: Vec<Endorsement> =
+        responses.iter().map(|response| response.endorsement.clone()).collect();
+    let mut tx = Transaction {
+        channel_id: proposal.channel_id.clone(),
+        tx_id: proposal.tx_id.clone(),
+        tx_type: TxType::EndorserTransaction,
+        timestamp: proposal.timestamp,
+        epoch: proposal.epoch,
+        creator: proposal.creator.clone(),
+        nonce: proposal.nonce.clone(),
+        invocation: proposal.invocation.clone(),
+        response: first.response.clone(),
+        rwset: first.rwset.clone(),
+        events: first.events.clone(),
+        endorsements,
+        signature: [0u8; 32],
+    };
+    let digest = tx.signing_digest();
+    tx.signature = client.sign(&digest);
+    Ok(tx)
+}

@@ -1,0 +1,140 @@
+//! Sample chaincode: asset registry and transfers (a simplified version of Fabric's
+//! fabcar / commercial-paper samples).
+//!
+//! Asset keys are `asset.<id>`, and values are encoded as `owner|value|uri`.
+
+use crate::fabric::chaincode::{Chaincode, ChaincodeError, ChaincodeStub};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub owner: String,
+    pub value: u64,
+    pub uri: String,
+}
+
+pub fn encode_asset(asset: &Asset) -> Vec<u8> {
+    format!("{}|{}|{}", asset.owner, asset.value, asset.uri).into_bytes()
+}
+
+pub fn decode_asset(bytes: &[u8]) -> Result<Asset, ChaincodeError> {
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| ChaincodeError::new("asset: value is not valid UTF-8"))?;
+    let parts: Vec<&str> = text.split('|').collect();
+    if parts.len() != 3 {
+        return Err(ChaincodeError::new("asset: malformed record"));
+    }
+    let value = parts[1]
+        .parse::<u64>()
+        .map_err(|_| ChaincodeError::new("asset: malformed value"))?;
+    Ok(Asset { owner: parts[0].to_string(), value, uri: parts[2].to_string() })
+}
+
+fn argument<'a>(args: &'a [String], index: usize, name: &str) -> Result<&'a str, ChaincodeError> {
+    match args.get(index) {
+        Some(value) => Ok(value.as_str()),
+        None => Err(ChaincodeError::new(&format!("asset: missing argument {name}"))),
+    }
+}
+
+pub struct AssetChaincode;
+
+impl AssetChaincode {
+    pub fn new() -> AssetChaincode {
+        AssetChaincode
+    }
+}
+
+impl Chaincode for AssetChaincode {
+    fn invoke(
+        &self,
+        stub: &mut ChaincodeStub<'_>,
+        function: &str,
+        args: &[String],
+    ) -> Result<Vec<u8>, ChaincodeError> {
+        match function {
+            "InitLedger" => {
+                let seed = [
+                    ("asset001", "Alice", 100u64, "https://example.com/asset001"),
+                    ("asset002", "Bob", 200u64, "https://example.com/asset002"),
+                    ("asset003", "Carol", 300u64, "https://example.com/asset003"),
+                ];
+                for (id, owner, value, uri) in seed {
+                    let key = format!("asset.{id}");
+                    if stub.get_state(&key).is_none() {
+                        let asset = Asset {
+                            owner: owner.to_string(),
+                            value,
+                            uri: uri.to_string(),
+                        };
+                        stub.put_state(&key, encode_asset(&asset));
+                    }
+                }
+                stub.set_event("InitLedger", "3 assets seeded".as_bytes().to_vec());
+                Ok("ledger initialized".as_bytes().to_vec())
+            }
+            "CreateAsset" => {
+                let id = argument(args, 0, "id")?;
+                let owner = argument(args, 1, "owner")?;
+                let value = argument(args, 2, "value")?
+                    .parse::<u64>()
+                    .map_err(|_| ChaincodeError::new("asset: value is not a number"))?;
+                let uri = argument(args, 3, "uri")?;
+                let key = format!("asset.{id}");
+                if stub.get_state(&key).is_some() {
+                    return Err(ChaincodeError::new(&format!("asset: {id} already exists")));
+                }
+                let asset = Asset { owner: owner.to_string(), value, uri: uri.to_string() };
+                let encoded = encode_asset(&asset);
+                stub.put_state(&key, encoded.clone());
+                stub.set_event("CreateAsset", id.as_bytes().to_vec());
+                Ok(encoded)
+            }
+            "ReadAsset" => {
+                let id = argument(args, 0, "id")?;
+                let key = format!("asset.{id}");
+                match stub.get_state(&key) {
+                    Some(bytes) => Ok(bytes),
+                    None => Err(ChaincodeError::new(&format!("asset: {id} does not exist"))),
+                }
+            }
+            "TransferAsset" => {
+                let id = argument(args, 0, "id")?;
+                let new_owner = argument(args, 1, "new_owner")?;
+                let key = format!("asset.{id}");
+                let bytes = match stub.get_state(&key) {
+                    Some(bytes) => bytes,
+                    None => {
+                        return Err(ChaincodeError::new(&format!("asset: {id} does not exist")));
+                    }
+                };
+                let mut asset = decode_asset(&bytes)?;
+                asset.owner = new_owner.to_string();
+                let encoded = encode_asset(&asset);
+                stub.put_state(&key, encoded.clone());
+                stub.set_event("TransferAsset", id.as_bytes().to_vec());
+                Ok(encoded)
+            }
+            "DeleteAsset" => {
+                let id = argument(args, 0, "id")?;
+                let key = format!("asset.{id}");
+                if stub.get_state(&key).is_none() {
+                    return Err(ChaincodeError::new(&format!("asset: {id} does not exist")));
+                }
+                stub.del_state(&key);
+                stub.set_event("DeleteAsset", id.as_bytes().to_vec());
+                Ok(format!("asset {id} deleted").into_bytes())
+            }
+            "GetAllAssets" => {
+                let entries = stub.get_state_by_range("asset.");
+                let mut out = String::new();
+                for (key, bytes) in entries {
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| ChaincodeError::new("asset: invalid UTF-8"))?;
+                    out.push_str(&format!("{key}={text}\n"));
+                }
+                Ok(out.into_bytes())
+            }
+            other => Err(ChaincodeError::new(&format!("asset: unknown function {other}"))),
+        }
+    }
+}

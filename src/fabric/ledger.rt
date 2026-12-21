@@ -1,0 +1,137 @@
+//! Ledger: block store + versioned world state + key history.
+//!
+//! Counterpart of Fabric `core/ledger/kvledger`: block store (block file),
+//! statedb (world state, LevelDB/CouchDB) and historydb (key history).
+
+use std::collections::BTreeMap;
+
+use crate::fabric::block::Block;
+use crate::fabric::crypto::Hash;
+use crate::fabric::rwset::{ReadVersion, ReadWriteSet, Version};
+
+/// An entry in the world state: value plus the version of the last transaction that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedValue {
+    pub value: Vec<u8>,
+    pub version: Version,
+}
+
+/// A key history record: one is appended for every write or delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub key: String,
+    pub tx_id: String,
+    pub version: Version,
+    /// `None` means this version is a delete.
+    pub value: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ledger {
+    blocks: Vec<Block>,
+    world_state: BTreeMap<String, VersionedValue>,
+    history: Vec<HistoryEntry>,
+}
+
+impl Ledger {
+    pub fn new() -> Ledger {
+        Ledger { blocks: Vec::new(), world_state: BTreeMap::new(), history: Vec::new() }
+    }
+
+    pub fn height(&self) -> u64 {
+        self.blocks.len() as u64
+    }
+
+    pub fn block(&self, number: u64) -> Option<&Block> {
+        self.blocks.get(number as usize)
+    }
+
+    pub fn last_block(&self) -> Option<&Block> {
+        self.blocks.last()
+    }
+
+    /// Hash of the last block on the chain; an empty ledger returns the all-zero hash.
+    pub fn last_hash(&self) -> Hash {
+        match self.blocks.last() {
+            Some(block) => block.hash(),
+            None => [0u8; 32],
+        }
+    }
+
+    pub fn get_state(&self, composite: &str) -> Option<&VersionedValue> {
+        self.world_state.get(composite)
+    }
+
+    /// Version of a key in the current world state, used for MVCC validation.
+    pub fn read_version(&self, composite: &str) -> ReadVersion {
+        match self.world_state.get(composite) {
+            Some(entry) => ReadVersion::At(entry.version),
+            None => ReadVersion::Absent,
+        }
+    }
+
+    /// Range query by key prefix, returned in composite-key order (BTreeMap guarantees ordering).
+    pub fn range_state(&self, prefix: &str) -> Vec<(String, VersionedValue)> {
+        let mut result = Vec::new();
+        for (key, value) in self.world_state.iter() {
+            if key.starts_with(prefix) {
+                result.push((key.clone(), value.clone()));
+            }
+        }
+        result
+    }
+
+    /// Full history of a composite key.
+    pub fn history(&self, composite: &str) -> Vec<HistoryEntry> {
+        let mut result = Vec::new();
+        for entry in &self.history {
+            if entry.key.as_str() == composite {
+                result.push(entry.clone());
+            }
+        }
+        result
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Apply a validated transaction to the world state and append its history records.
+    pub fn apply_transaction(&mut self, block_num: u64, tx_num: u32, tx_id: &str, rwset: &ReadWriteSet) {
+        let version = Version::new(block_num, tx_num);
+        for write in &rwset.writes {
+            match &write.value {
+                Some(bytes) => {
+                    self.world_state.insert(
+                        write.key.clone(),
+                        VersionedValue { value: bytes.clone(), version },
+                    );
+                    self.history.push(HistoryEntry {
+                        key: write.key.clone(),
+                        tx_id: tx_id.to_string(),
+                        version,
+                        value: Some(bytes.clone()),
+                    });
+                }
+                None => {
+                    self.world_state.remove(&write.key);
+                    self.history.push(HistoryEntry {
+                        key: write.key.clone(),
+                        tx_id: tx_id.to_string(),
+                        version,
+                        value: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// MVCC validation: every read version in the read-write set must equal the current version.
+    pub fn validate_mvcc(&self, rwset: &ReadWriteSet) -> bool {
+        rwset.reads.iter().all(|read| self.read_version(&read.key) == read.version)
+    }
+
+    pub fn append_block(&mut self, block: Block) {
+        self.blocks.push(block);
+    }
+}

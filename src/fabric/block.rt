@@ -1,0 +1,252 @@
+//! Blocks, transactions, endorsements, and transaction ID / digest computation.
+//!
+//! Simplified versions of Fabric `common.Block`, `protos.Transaction`,
+//! `protos.ChannelHeader`, `protos.ChaincodeInvocationSpec`, `protos.Endorsement`, etc.
+
+use crate::fabric::codec::{put_bytes, put_str, put_u32, put_u64};
+use crate::fabric::crypto::{hex_encode, sha256, Hash, Mac};
+use crate::fabric::events::{encode_events, ChaincodeEvent};
+use crate::fabric::identity::Identity;
+use crate::fabric::rwset::ReadWriteSet;
+
+/// All-zero hash, used as the genesis block's previous_hash.
+pub fn zero_hash() -> Hash {
+    [0u8; 32]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxType {
+    EndorserTransaction,
+    Config,
+}
+
+impl TxType {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TxType::EndorserTransaction => "ENDORSER_TRANSACTION",
+            TxType::Config => "CONFIG",
+        }
+    }
+}
+
+/// A chaincode invocation (chaincode name + function + args in `ChaincodeInvocationSpec`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChaincodeInvocation {
+    pub chaincode_name: String,
+    pub function: String,
+    pub args: Vec<String>,
+}
+
+impl ChaincodeInvocation {
+    pub fn new(chaincode_name: &str, function: &str, args: &[&str]) -> ChaincodeInvocation {
+        ChaincodeInvocation {
+            chaincode_name: chaincode_name.to_string(),
+            function: function.to_string(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+}
+
+/// One endorsement: the endorser's identity plus its signature over the endorsement digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endorsement {
+    pub endorser: Identity,
+    pub signature: Mac,
+}
+
+/// An endorsed transaction (ChannelHeader + SignatureHeader + payload in Fabric `Transaction`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transaction {
+    pub channel_id: String,
+    pub tx_id: String,
+    pub tx_type: TxType,
+    pub timestamp: u64,
+    pub epoch: u64,
+    pub creator: Identity,
+    pub nonce: Vec<u8>,
+    pub invocation: ChaincodeInvocation,
+    pub response: Vec<u8>,
+    pub rwset: ReadWriteSet,
+    pub events: Vec<ChaincodeEvent>,
+    pub endorsements: Vec<Endorsement>,
+    /// Client signature over `signing_digest()`.
+    pub signature: Mac,
+}
+
+/// Transaction ID: deterministically computed from channel, creator, nonce, timestamp and invocation.
+pub fn compute_tx_id(
+    channel_id: &str,
+    creator: &Identity,
+    nonce: &[u8],
+    timestamp: u64,
+    invocation: &ChaincodeInvocation,
+) -> String {
+    let mut out = Vec::new();
+    put_str(&mut out, "fabric-rt/tx-id");
+    put_str(&mut out, channel_id);
+    put_str(&mut out, &creator.msp_id);
+    put_str(&mut out, &creator.id);
+    put_str(&mut out, creator.role.label());
+    put_bytes(&mut out, nonce);
+    put_u64(&mut out, timestamp);
+    put_str(&mut out, &invocation.chaincode_name);
+    put_str(&mut out, &invocation.function);
+    put_u32(&mut out, invocation.args.len() as u32);
+    for arg in &invocation.args {
+        put_str(&mut out, arg);
+    }
+    hex_encode(&sha256(&out))
+}
+
+/// Digest signed by the client: covers the transaction header and invocation, not endorsement results.
+pub fn tx_signing_digest(
+    channel_id: &str,
+    tx_id: &str,
+    timestamp: u64,
+    epoch: u64,
+    creator: &Identity,
+    nonce: &[u8],
+    invocation: &ChaincodeInvocation,
+) -> Hash {
+    let mut out = Vec::new();
+    put_str(&mut out, "fabric-rt/tx-signing");
+    put_str(&mut out, channel_id);
+    put_str(&mut out, tx_id);
+    put_u64(&mut out, timestamp);
+    put_u64(&mut out, epoch);
+    put_str(&mut out, &creator.msp_id);
+    put_str(&mut out, &creator.id);
+    put_str(&mut out, creator.role.label());
+    put_bytes(&mut out, nonce);
+    put_str(&mut out, &invocation.chaincode_name);
+    put_str(&mut out, &invocation.function);
+    put_u32(&mut out, invocation.args.len() as u32);
+    for arg in &invocation.args {
+        put_str(&mut out, arg);
+    }
+    sha256(&out)
+}
+
+/// Digest signed by each endorser: covers the response, read-write set and events.
+pub fn endorsement_digest_parts(
+    channel_id: &str,
+    tx_id: &str,
+    response: &[u8],
+    rwset: &ReadWriteSet,
+    events: &[ChaincodeEvent],
+) -> Hash {
+    let mut out = Vec::new();
+    put_str(&mut out, "fabric-rt/endorsement");
+    put_str(&mut out, channel_id);
+    put_str(&mut out, tx_id);
+    put_bytes(&mut out, response);
+    put_bytes(&mut out, &rwset.encode());
+    put_bytes(&mut out, &encode_events(events));
+    sha256(&out)
+}
+
+impl Transaction {
+    pub fn signing_digest(&self) -> Hash {
+        tx_signing_digest(
+            &self.channel_id,
+            &self.tx_id,
+            self.timestamp,
+            self.epoch,
+            &self.creator,
+            &self.nonce,
+            &self.invocation,
+        )
+    }
+
+    pub fn endorsement_digest(&self) -> Hash {
+        endorsement_digest_parts(
+            &self.channel_id,
+            &self.tx_id,
+            &self.response,
+            &self.rwset,
+            &self.events,
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockHeader {
+    pub number: u64,
+    pub previous_hash: Hash,
+    pub data_hash: Hash,
+}
+
+impl BlockHeader {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u64(&mut out, self.number);
+        put_bytes(&mut out, &self.previous_hash);
+        put_bytes(&mut out, &self.data_hash);
+        out
+    }
+
+    /// Block hash = SHA-256 of the encoded header bytes (same as Fabric).
+    pub fn hash(&self) -> Hash {
+        sha256(&self.encode())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub header: BlockHeader,
+    pub transactions: Vec<Transaction>,
+}
+
+impl Block {
+    pub fn new(number: u64, previous_hash: Hash, transactions: Vec<Transaction>) -> Block {
+        let data_hash = hash_transactions(&transactions);
+        Block {
+            header: BlockHeader { number, previous_hash, data_hash },
+            transactions,
+        }
+    }
+
+    pub fn hash(&self) -> Hash {
+        self.header.hash()
+    }
+
+    pub fn data_hash_valid(&self) -> bool {
+        hash_transactions(&self.transactions) == self.header.data_hash
+    }
+}
+
+/// Block data hash: SHA-256 over the deterministic encoding of the transaction list.
+pub fn hash_transactions(transactions: &[Transaction]) -> Hash {
+    let mut out = Vec::new();
+    put_str(&mut out, "fabric-rt/block-data");
+    put_u32(&mut out, transactions.len() as u32);
+    for tx in transactions {
+        put_str(&mut out, &tx.tx_id);
+        put_str(&mut out, &tx.channel_id);
+        put_str(&mut out, tx.tx_type.label());
+        put_u64(&mut out, tx.timestamp);
+        put_u64(&mut out, tx.epoch);
+        put_str(&mut out, &tx.creator.msp_id);
+        put_str(&mut out, &tx.creator.id);
+        put_str(&mut out, tx.creator.role.label());
+        put_bytes(&mut out, &tx.nonce);
+        put_str(&mut out, &tx.invocation.chaincode_name);
+        put_str(&mut out, &tx.invocation.function);
+        put_u32(&mut out, tx.invocation.args.len() as u32);
+        for arg in &tx.invocation.args {
+            put_str(&mut out, arg);
+        }
+        put_bytes(&mut out, &tx.response);
+        put_bytes(&mut out, &tx.rwset.encode());
+        put_bytes(&mut out, &encode_events(&tx.events));
+        put_u32(&mut out, tx.endorsements.len() as u32);
+        for endorsement in &tx.endorsements {
+            put_str(&mut out, &endorsement.endorser.msp_id);
+            put_str(&mut out, &endorsement.endorser.id);
+            put_str(&mut out, endorsement.endorser.role.label());
+            put_bytes(&mut out, &endorsement.signature);
+        }
+        put_bytes(&mut out, &tx.signature);
+    }
+    sha256(&out)
+}

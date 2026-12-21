@@ -1,0 +1,114 @@
+//! Read-write set (a simplified counterpart of Fabric `kvrwset.KVRWSet`).
+//!
+//! Every key read by chaincode during endorsement records the world-state version seen at
+//! that moment (for MVCC). Writes are buffered in `writes` and only reach the world state
+//! after ordering and commit validation succeed.
+
+use crate::fabric::codec::{put_bytes, put_str, put_u32, put_u64};
+use crate::fabric::crypto::{sha256, Hash};
+
+/// Version of a key in the world state: the (block number, transaction index) that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Version {
+    pub block_num: u64,
+    pub tx_num: u32,
+}
+
+impl Version {
+    pub fn new(block_num: u64, tx_num: u32) -> Version {
+        Version { block_num, tx_num }
+    }
+
+    pub fn label(&self) -> String {
+        format!("v{}:{}", self.block_num, self.tx_num)
+    }
+}
+
+/// Version observed by a read: `Absent` when the key does not exist (Fabric's nil version).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadVersion {
+    Absent,
+    At(Version),
+}
+
+impl ReadVersion {
+    pub fn from_version(version: Option<Version>) -> ReadVersion {
+        match version {
+            Some(v) => ReadVersion::At(v),
+            None => ReadVersion::Absent,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            ReadVersion::Absent => "ABSENT".to_string(),
+            ReadVersion::At(v) => v.label(),
+        }
+    }
+}
+
+/// One key read: the key is a composite key including the chaincode namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KVRead {
+    pub key: String,
+    pub version: ReadVersion,
+}
+
+/// One key write; `value` of `None` means delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KVWrite {
+    pub key: String,
+    pub value: Option<Vec<u8>>,
+}
+
+/// Read-write set of a single transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ReadWriteSet {
+    pub reads: Vec<KVRead>,
+    pub writes: Vec<KVWrite>,
+}
+
+impl ReadWriteSet {
+    pub fn new() -> ReadWriteSet {
+        ReadWriteSet { reads: Vec::new(), writes: Vec::new() }
+    }
+
+    /// Deterministic encoding used for endorsement digests and block data hashes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, self.reads.len() as u32);
+        for read in &self.reads {
+            put_str(&mut out, &read.key);
+            match read.version {
+                ReadVersion::Absent => out.push(0),
+                ReadVersion::At(v) => {
+                    out.push(1);
+                    put_u64(&mut out, v.block_num);
+                    put_u32(&mut out, v.tx_num);
+                }
+            }
+        }
+        put_u32(&mut out, self.writes.len() as u32);
+        for write in &self.writes {
+            put_str(&mut out, &write.key);
+            match &write.value {
+                None => out.push(0),
+                Some(bytes) => {
+                    out.push(1);
+                    put_bytes(&mut out, bytes);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn digest(&self) -> Hash {
+        sha256(&self.encode())
+    }
+}
+
+/// Chaincode namespace + user key -> world-state composite key
+/// (Fabric's `chaincodeName + "\x00" + key`).
+pub fn composite_key(chaincode: &str, key: &str) -> String {
+    format!("{}\0{}", chaincode, key)
+}

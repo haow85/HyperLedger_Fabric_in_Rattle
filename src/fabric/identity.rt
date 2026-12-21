@@ -1,0 +1,103 @@
+//! Simplified identity and MSP (Membership Service Provider) model.
+//!
+//! Real Fabric uses X.509 certificates, the MSP directory and BCCSP verification. Here a
+//! certificate is abstracted as `Identity { msp_id, id, role }`, `MspRegistry` stands in for
+//! the MSP certificate store, and a symmetric toy MAC (see crypto.rt) replaces ECDSA.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::fabric::crypto::{authenticate, Mac};
+
+/// Common Fabric MSPRole values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    Client,
+    Peer,
+    Orderer,
+    Admin,
+}
+
+impl Role {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Role::Client => "client",
+            Role::Peer => "peer",
+            Role::Orderer => "orderer",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// An identity enrolled in the MSP.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Identity {
+    pub msp_id: String,
+    pub id: String,
+    pub role: Role,
+}
+
+impl Identity {
+    pub fn new(msp_id: &str, id: &str, role: Role) -> Identity {
+        Identity { msp_id: msp_id.to_string(), id: id.to_string(), role }
+    }
+
+    pub fn label(&self) -> String {
+        format!("{}:{} ({})", self.msp_id, self.id, self.role.label())
+    }
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// A signer holding an identity and its secret (Fabric's `msp.SigningIdentity`).
+#[derive(Clone, Debug)]
+pub struct Signer {
+    pub identity: Identity,
+    pub secret: Vec<u8>,
+}
+
+impl Signer {
+    pub fn sign(&self, message: &[u8]) -> Mac {
+        authenticate(&self.secret, message)
+    }
+}
+
+/// Simplified MSP: stores the secret of every enrolled identity to verify its MAC.
+#[derive(Clone, Debug)]
+pub struct MspRegistry {
+    credentials: BTreeMap<Identity, Vec<u8>>,
+}
+
+impl MspRegistry {
+    pub fn new() -> MspRegistry {
+        MspRegistry { credentials: BTreeMap::new() }
+    }
+
+    /// Enroll an identity (like registering with a CA and obtaining a certificate) and
+    /// return a usable signer.
+    pub fn enroll(&mut self, msp_id: &str, id: &str, role: Role, secret: &[u8]) -> Signer {
+        let identity = Identity::new(msp_id, id, role);
+        self.credentials.insert(identity.clone(), secret.to_vec());
+        Signer { identity, secret: secret.to_vec() }
+    }
+
+    /// Verify the MAC of an identity over a message.
+    pub fn verify(&self, identity: &Identity, message: &[u8], mac: &Mac) -> bool {
+        match self.credentials.get(identity) {
+            Some(secret) => authenticate(secret, message) == *mac,
+            None => false,
+        }
+    }
+
+    pub fn is_enrolled(&self, identity: &Identity) -> bool {
+        self.credentials.contains_key(identity)
+    }
+
+    pub fn len(&self) -> usize {
+        self.credentials.len()
+    }
+}

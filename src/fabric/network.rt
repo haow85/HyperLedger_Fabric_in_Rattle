@@ -1,0 +1,212 @@
+//! Single-process test network: wires the MSP, ordering service, several peers and
+//! endorsement policies into one channel, exposing client-side submit (endorse -> order ->
+//! cut -> deliver/commit) and query.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::fabric::block::ChaincodeInvocation;
+use crate::fabric::chaincode::Chaincode;
+use crate::fabric::committer::{BlockResult, CommitError, TxValidationCode};
+use crate::fabric::endorser::{assemble_transaction, EndorseError, Proposal};
+use crate::fabric::identity::{MspRegistry, Role, Signer};
+use crate::fabric::orderer::{Orderer, OrdererError};
+use crate::fabric::peer::Peer;
+use crate::fabric::policy::EndorsementPolicy;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkError {
+    UnknownPeer(usize),
+    Endorse(EndorseError),
+    Orderer(OrdererError),
+    Commit(CommitError),
+}
+
+impl fmt::Display for NetworkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NetworkError::UnknownPeer(index) => write!(f, "no peer with index {index}"),
+            NetworkError::Endorse(error) => write!(f, "endorsement failed: {error}"),
+            NetworkError::Orderer(error) => write!(f, "ordering failed: {error}"),
+            NetworkError::Commit(error) => write!(f, "commit failed: {error}"),
+        }
+    }
+}
+
+/// Result of one submit: the transaction ID and, if this call cut and delivered a block,
+/// the commit result of every peer.
+#[derive(Clone, Debug)]
+pub struct SubmitOutcome {
+    pub tx_id: String,
+    pub committed: Vec<BlockResult>,
+}
+
+impl SubmitOutcome {
+    /// Validation code once the transaction is committed; None while still pending in the orderer.
+    pub fn validation(&self) -> Option<TxValidationCode> {
+        for result in &self.committed {
+            if let Some(code) = result.validation_of(&self.tx_id) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.validation().is_none()
+    }
+}
+
+pub struct FabricNetwork {
+    pub channel_id: String,
+    pub msp: MspRegistry,
+    pub orderer: Orderer,
+    pub peers: Vec<Peer>,
+    pub policies: BTreeMap<String, EndorsementPolicy>,
+    nonce_counter: u64,
+    clock: u64,
+}
+
+impl FabricNetwork {
+    pub fn new(channel_id: &str, max_tx_per_block: usize) -> FabricNetwork {
+        FabricNetwork {
+            channel_id: channel_id.to_string(),
+            msp: MspRegistry::new(),
+            orderer: Orderer::new(channel_id, max_tx_per_block),
+            peers: Vec::new(),
+            policies: BTreeMap::new(),
+            nonce_counter: 0,
+            clock: 0,
+        }
+    }
+
+    /// Enroll an identity in the MSP and return its signer.
+    pub fn enroll(&mut self, msp_id: &str, id: &str, role: Role, secret: &[u8]) -> Signer {
+        self.msp.enroll(msp_id, id, role, secret)
+    }
+
+    /// Join a peer to the channel and return its index.
+    pub fn add_peer(&mut self, name: &str, signer: Signer) -> usize {
+        let index = self.peers.len();
+        self.peers.push(Peer::new(name, signer, &self.channel_id));
+        index
+    }
+
+    /// Install chaincode on the given peer.
+    pub fn install_chaincode(
+        &mut self,
+        peer_index: usize,
+        name: &str,
+        chaincode: Box<dyn Chaincode>,
+    ) -> Result<(), NetworkError> {
+        match self.peers.get_mut(peer_index) {
+            Some(peer) => {
+                peer.install(name, chaincode);
+                Ok(())
+            }
+            None => Err(NetworkError::UnknownPeer(peer_index)),
+        }
+    }
+
+    /// Set the channel-level endorsement policy for a chaincode (like Fabric lifecycle's
+    /// chaincode definition).
+    pub fn set_endorsement_policy(&mut self, chaincode: &str, policy: EndorsementPolicy) {
+        self.policies.insert(chaincode.to_string(), policy);
+    }
+
+    /// Build and sign a proposal (advances the simulator's logical clock and nonce).
+    pub fn build_proposal(
+        &mut self,
+        client: &Signer,
+        chaincode: &str,
+        function: &str,
+        args: &[&str],
+    ) -> Proposal {
+        self.nonce_counter += 1;
+        self.clock += 1;
+        let nonce = format!("nonce-{}", self.nonce_counter).into_bytes();
+        let invocation = ChaincodeInvocation::new(chaincode, function, args);
+        Proposal::new(&self.channel_id, &client.identity, nonce, self.clock, invocation)
+            .signed(client)
+    }
+
+    /// Client-side submit: collect endorsements from the named peers -> assemble and sign the
+    /// transaction -> broadcast to the orderer. If the batch limit is reached, cut a block
+    /// immediately and deliver it to every peer for commit.
+    pub fn submit(
+        &mut self,
+        client: &Signer,
+        chaincode: &str,
+        function: &str,
+        args: &[&str],
+        endorsers: &[usize],
+    ) -> Result<SubmitOutcome, NetworkError> {
+        let proposal = self.build_proposal(client, chaincode, function, args);
+        let mut responses = Vec::new();
+        for index in endorsers {
+            let peer = match self.peers.get(*index) {
+                Some(peer) => peer,
+                None => return Err(NetworkError::UnknownPeer(*index)),
+            };
+            match peer.endorse(&proposal, &self.msp) {
+                Ok(response) => responses.push(response),
+                Err(error) => return Err(NetworkError::Endorse(error)),
+            }
+        }
+        let tx = match assemble_transaction(&proposal, &responses, client) {
+            Ok(tx) => tx,
+            Err(error) => return Err(NetworkError::Endorse(error)),
+        };
+        let tx_id = tx.tx_id.clone();
+        if let Err(error) = self.orderer.broadcast(tx) {
+            return Err(NetworkError::Orderer(error));
+        }
+        let mut committed = Vec::new();
+        if self.orderer.should_cut() {
+            committed = self.cut_and_deliver()?;
+        }
+        Ok(SubmitOutcome { tx_id, committed })
+    }
+
+    /// Batch-timeout path: cut the orderer's pending transactions into a block and deliver
+    /// it to every peer.
+    pub fn flush(&mut self) -> Result<Vec<BlockResult>, NetworkError> {
+        if self.orderer.pending_count() == 0 {
+            return Ok(Vec::new());
+        }
+        self.cut_and_deliver()
+    }
+
+    fn cut_and_deliver(&mut self) -> Result<Vec<BlockResult>, NetworkError> {
+        let mut results = Vec::new();
+        if let Some(block) = self.orderer.cut_block() {
+            for peer in &mut self.peers {
+                match peer.commit(&block, &self.policies, &self.msp) {
+                    Ok(result) => results.push(result),
+                    Err(error) => return Err(NetworkError::Commit(error)),
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Read-only query: simulate on a single peer without ordering or committing.
+    pub fn query(
+        &mut self,
+        client: &Signer,
+        chaincode: &str,
+        function: &str,
+        args: &[&str],
+        peer_index: usize,
+    ) -> Result<Vec<u8>, NetworkError> {
+        let proposal = self.build_proposal(client, chaincode, function, args);
+        let peer = match self.peers.get(peer_index) {
+            Some(peer) => peer,
+            None => return Err(NetworkError::UnknownPeer(peer_index)),
+        };
+        match peer.endorse(&proposal, &self.msp) {
+            Ok(response) => Ok(response.response),
+            Err(error) => Err(NetworkError::Endorse(error)),
+        }
+    }
+}

@@ -1,0 +1,182 @@
+//! Demo program: simulates one Fabric channel in a single process and runs the whole
+//! proposal -> endorsement -> ordering/block cut -> commit validation flow (including an
+//! MVCC conflict and an endorsement policy failure).
+#![dialect(Rust)]
+
+use fabric_core::fabric::asset::AssetChaincode;
+use fabric_core::fabric::committer::BlockResult;
+use fabric_core::fabric::crypto::short_hash;
+use fabric_core::fabric::identity::Role;
+use fabric_core::fabric::network::{FabricNetwork, SubmitOutcome};
+use fabric_core::fabric::policy::EndorsementPolicy;
+use fabric_core::fabric::rwset::composite_key;
+
+/// Print each block once (all peers produce the same commit result, deduplicated by block number).
+fn print_blocks(results: &[BlockResult]) {
+    let mut seen: Vec<u64> = Vec::new();
+    for result in results {
+        if seen.iter().any(|number| *number == result.block_number) {
+            continue;
+        }
+        seen.push(result.block_number);
+        println!(
+            "  block #{} hash={} txs={} valid={}",
+            result.block_number,
+            short_hash(&result.block_hash),
+            result.tx_results.len(),
+            result.valid_count()
+        );
+        for tx in &result.tx_results {
+            println!("    tx {} -> {} ({})", &tx.tx_id[..12], tx.code.label(), tx.message);
+        }
+    }
+}
+
+fn show_outcome(label: &str, outcome: &SubmitOutcome) {
+    let tx_short = &outcome.tx_id[..12];
+    match outcome.validation() {
+        Some(code) => println!("[{label}] tx {tx_short} -> {}", code.label()),
+        None => println!("[{label}] tx {tx_short} -> pending (waiting for batch cut)"),
+    }
+    print_blocks(&outcome.committed);
+}
+
+fn main() {
+    println!("== fabric-rt: Hyperledger Fabric core transaction pipeline (Rattle / Rust dialect) ==");
+
+    // Batch limit is 2 transactions: reaching it cuts a block automatically, otherwise
+    // flush() simulates the batch-timeout cut.
+    let mut net = FabricNetwork::new("mychannel", 2);
+
+    // MSP: enroll the peers of two organizations, the orderer and a client identity
+    // (simplified certificate model).
+    let org1_peer = net.enroll(
+        "Org1MSP",
+        "peer0.org1.example.com",
+        Role::Peer,
+        "org1-peer-secret".as_bytes(),
+    );
+    let org2_peer = net.enroll(
+        "Org2MSP",
+        "peer0.org2.example.com",
+        Role::Peer,
+        "org2-peer-secret".as_bytes(),
+    );
+    let _orderer = net.enroll(
+        "OrdererMSP",
+        "orderer.example.com",
+        Role::Orderer,
+        "orderer-secret".as_bytes(),
+    );
+    let user1 = net.enroll(
+        "Org1MSP",
+        "User1@org1.example.com",
+        Role::Client,
+        "user1-secret".as_bytes(),
+    );
+
+    // Peers joining the channel.
+    let p0 = net.add_peer("peer0.org1", org1_peer);
+    let p1 = net.add_peer("peer0.org2", org2_peer);
+
+    // Lifecycle: install the asset chaincode on both peers, policy AND(Org1MSP.peer, Org2MSP.peer).
+    net.install_chaincode(p0, "asset", Box::new(AssetChaincode)).expect("install on peer0");
+    net.install_chaincode(p1, "asset", Box::new(AssetChaincode)).expect("install on peer1");
+    net.set_endorsement_policy(
+        "asset",
+        EndorsementPolicy::all(vec![
+            EndorsementPolicy::signed_by("Org1MSP", Role::Peer),
+            EndorsementPolicy::signed_by("Org2MSP", Role::Peer),
+        ]),
+    );
+    let both = [p0, p1];
+
+    println!("\n-- 1. Normal flow: InitLedger + CreateAsset (batch of 2, auto cut) --");
+    let outcome = net
+        .submit(&user1, "asset", "InitLedger", &[], &both)
+        .expect("InitLedger");
+    show_outcome("InitLedger", &outcome);
+    let outcome = net
+        .submit(
+            &user1,
+            "asset",
+            "CreateAsset",
+            &["asset004", "Dave", "400", "https://example.com/asset004"],
+            &both,
+        )
+        .expect("CreateAsset");
+    show_outcome("CreateAsset", &outcome);
+
+    println!("\n-- 2. MVCC read conflict: two concurrent transfers read the same version; the first commits --");
+    let outcome = net
+        .submit(&user1, "asset", "TransferAsset", &["asset004", "Bob"], &both)
+        .expect("transfer to Bob");
+    show_outcome("Transfer->Bob", &outcome);
+    let outcome = net
+        .submit(&user1, "asset", "TransferAsset", &["asset004", "Mallory"], &both)
+        .expect("transfer to Mallory");
+    show_outcome("Transfer->Mallory", &outcome);
+
+    let owner = net
+        .query(&user1, "asset", "ReadAsset", &["asset004"], p0)
+        .expect("read asset004");
+    println!("  ReadAsset(asset004) = {}", String::from_utf8(owner).expect("utf8"));
+
+    println!("\n-- 3. Endorsement policy failure: only Org1 endorses, which does not satisfy AND --");
+    let outcome = net
+        .submit(&user1, "asset", "TransferAsset", &["asset004", "Eve"], &[p0])
+        .expect("single endorsement");
+    show_outcome("Transfer->Eve", &outcome);
+    let flushed = net.flush().expect("flush");
+    println!("  flush (batch-timeout path) -> {} peer commit results", flushed.len());
+    print_blocks(&flushed);
+
+    let owner = net
+        .query(&user1, "asset", "ReadAsset", &["asset004"], p0)
+        .expect("read asset004");
+    println!(
+        "  ReadAsset(asset004) = {} (failed transaction did not modify world state)",
+        String::from_utf8(owner).expect("utf8")
+    );
+
+    println!("\n-- 4. Range query and key history --");
+    let all = net
+        .query(&user1, "asset", "GetAllAssets", &[], p0)
+        .expect("range query");
+    println!("  GetAllAssets:\n{}", String::from_utf8(all).expect("utf8"));
+    let history = net.peers[p0]
+        .ledger()
+        .history(&composite_key("asset", "asset.asset004"));
+    println!("  history(asset004):");
+    for entry in &history {
+        let value = match &entry.value {
+            Some(bytes) => String::from_utf8(bytes.clone()).unwrap_or_else(|_| "<binary>".to_string()),
+            None => "<deleted>".to_string(),
+        };
+        println!("    {} tx={} value={}", entry.version.label(), &entry.tx_id[..12], value);
+    }
+
+    println!("\n-- 5. Delete an asset and keep cutting blocks --");
+    let outcome = net
+        .submit(&user1, "asset", "DeleteAsset", &["asset003"], &both)
+        .expect("DeleteAsset");
+    show_outcome("DeleteAsset(asset003)", &outcome);
+    let outcome = net
+        .submit(
+            &user1,
+            "asset",
+            "CreateAsset",
+            &["asset005", "Erin", "500", "https://example.com/asset005"],
+            &both,
+        )
+        .expect("CreateAsset asset005");
+    show_outcome("CreateAsset(asset005)", &outcome);
+
+    println!("\n-- 6. Ledger height and chain head hash per peer --");
+    for peer in &net.peers {
+        let head = short_hash(&peer.ledger().last_hash());
+        println!("  {}: height={} head={}", peer.name, peer.ledger_height(), head);
+    }
+
+    println!("\nDone.");
+}
